@@ -66,6 +66,44 @@
         </div>
       </div>
       
+      <!-- 展开/收起按钮 - 已移至结果面板标题栏 -->
+      <!-- <div class="toggle-button-container">
+        <button @click="toggleResults" class="main-toggle-btn" v-if="analysisResults.length > 0">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" :class="{ 'rotated': showResults }">
+            <path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          {{ showResults ? '收起结果' : '展开结果' }}
+        </button>
+      </div> -->
+      
+      <!-- 结果展示栏 -->
+      <div class="results-panel" v-if="analysisResults.length > 0" :class="{ 'show': showResults }">
+        <div class="results-header">
+          <h3>📋 分析结果详情</h3>
+          <button @click="toggleResults" class="toggle-btn">
+            {{ showResults ? '收起' : '展开' }}
+          </button>
+        </div>
+        <div class="results-content" v-if="showResults">
+          <div v-if="analysisResults.length === 0" class="no-results">
+            暂无分析结果
+          </div>
+          <div v-else class="results-list">
+            <div 
+              v-for="(result, index) in analysisResults" 
+              :key="index" 
+              class="result-item"
+            >
+              <div class="result-header">
+                <span class="result-index">{{ index + 1 }}</span>
+                <span class="result-text">{{ result.text }}</span>
+              </div>
+              <div class="result-annotation">{{ result.annotation }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      
       <!-- 左下角设置图标 -->
       <div class="settings-icon" @click="toggleSettings">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -116,7 +154,7 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { parseFile, formatTextForDisplay } from '../utils/fileParser.js'
-import { analyzeLLM, applyAnnotations, applyVisualAnnotations, mockLLMAnalysis } from '../utils/llmService.js'
+import { analyzeLLM, applyAnnotations, applyVisualAnnotations, mockLLMAnalysis, processAnnotations } from '../utils/llmService.js'
 
 // 响应式数据
 const selectedFile = ref(null)
@@ -129,6 +167,10 @@ const annotationCount = ref(0)
 const lastReviewTime = ref(null)
 const importedFileFormat = ref('') // 跟踪导入文件的格式
 const annotatedContent = ref('') // 存储带批注的内容，用于导出
+
+// 结果展示栏相关
+const showResults = ref(false)
+const analysisResults = ref([])
 
 // 设置相关
 const selectedModel = ref('custom')
@@ -220,16 +262,30 @@ const startReview = async () => {
       annotations = await mockLLMAnalysis(textContent.value, prompt.value)
     }
     
-    // 文本展示框显示带有视觉标记但不包含批注文字的内容
+    // 处理annotations，确保与视觉显示一致
+     const processedAnnotations = processAnnotations(annotations, textContent.value)
+     
+     // 文本展示框显示带有视觉标记但不包含批注文字的内容
      displayContent.value = applyVisualAnnotations(textContent.value, annotations)
      // 存储完整批注内容用于导出
      annotatedContent.value = applyAnnotations(textContent.value, annotations)
      
-     // 更新统计信息
-     annotationCount.value = annotations.length
+     // 更新统计信息 - 使用处理后的数量
+     annotationCount.value = processedAnnotations.length
      lastReviewTime.value = new Date().toLocaleString()
      
-     console.log(`审核完成，发现 ${annotations.length} 个问题`)
+     // 更新结果展示栏数据 - 使用处理后的annotations
+     analysisResults.value = processedAnnotations.map(annotation => ({
+       text: textContent.value.substring(annotation.startIndex, annotation.endIndex),
+       annotation: annotation.annotation
+     }))
+     
+     // 如果有结果，自动展开结果面板
+     if (processedAnnotations.length > 0) {
+       showResults.value = true
+     }
+     
+     console.log(`审核完成，发现 ${processedAnnotations.length} 个问题`)
     
   } catch (error) {
     console.error('审核失败:', error)
@@ -242,6 +298,11 @@ const startReview = async () => {
 // 切换设置面板
 const toggleSettings = () => {
   showSettings.value = !showSettings.value
+}
+
+// 切换结果展示面板
+const toggleResults = () => {
+  showResults.value = !showResults.value
 }
 
 // 保存设置
@@ -464,24 +525,49 @@ const setupAnnotationTooltips = () => {
     const tooltipEl = createTooltip()
     tooltipEl.textContent = content
     
-    const rect = element.getBoundingClientRect()
-    const tooltipRect = tooltipEl.getBoundingClientRect()
-    
-    // 计算位置
-    let left = rect.left + rect.width / 2 - tooltipRect.width / 2
-    let top = rect.top - tooltipRect.height - 10
-    
-    // 确保不超出视窗
-    if (left < 10) left = 10
-    if (left + tooltipRect.width > window.innerWidth - 10) {
-      left = window.innerWidth - tooltipRect.width - 10
+    // 计算位置的函数
+    const calculatePosition = () => {
+      const rect = element.getBoundingClientRect()
+      const tooltipRect = tooltipEl.getBoundingClientRect()
+      
+      // 计算位置
+      let left = rect.left + rect.width / 2 - tooltipRect.width / 2
+      let top = rect.top - tooltipRect.height - 10
+      
+      // 确保不超出视窗
+      if (left < 10) left = 10
+      if (left + tooltipRect.width > window.innerWidth - 10) {
+        left = window.innerWidth - tooltipRect.width - 10
+      }
+      if (top < 10) {
+        top = rect.bottom + 10
+      }
+      
+      tooltipEl.style.left = left + 'px'
+      tooltipEl.style.top = top + 'px'
     }
-    if (top < 10) {
-      top = rect.bottom + 10
+    
+    // 立即计算一次位置
+    calculatePosition()
+    
+    // 检查是否包含图片，如果有图片则延迟重新计算位置
+    const textDisplay = document.querySelector('.text-display')
+    const images = textDisplay ? textDisplay.querySelectorAll('img') : []
+    
+    if (images.length > 0) {
+      // 等待图片加载完成后重新计算位置
+      setTimeout(() => {
+        calculatePosition()
+      }, 100)
+      
+      // 监听图片加载事件
+      images.forEach(img => {
+        if (!img.complete) {
+          img.addEventListener('load', calculatePosition, { once: true })
+        }
+      })
     }
     
-    tooltipEl.style.left = left + 'px'
-    tooltipEl.style.top = top + 'px'
     tooltipEl.style.opacity = '1'
     tooltipEl.style.visibility = 'visible'
   }
@@ -494,11 +580,15 @@ const setupAnnotationTooltips = () => {
     }
   }
   
+  // 当前悬浮的元素引用
+  let currentHoveredElement = null
+  
   // 事件委托处理批注悬浮
   document.addEventListener('mouseover', (e) => {
     if (e.target.classList.contains('annotation')) {
       const content = e.target.getAttribute('data-annotation')
       if (content) {
+        currentHoveredElement = e.target
         showTooltip(e.target, content)
       }
     }
@@ -506,7 +596,28 @@ const setupAnnotationTooltips = () => {
   
   document.addEventListener('mouseout', (e) => {
     if (e.target.classList.contains('annotation')) {
+      currentHoveredElement = null
       hideTooltip()
+    }
+  })
+  
+  // 监听滚动事件，重新计算悬浮提示位置
+  document.addEventListener('scroll', () => {
+    if (currentHoveredElement && tooltip && tooltip.style.opacity === '1') {
+      const content = currentHoveredElement.getAttribute('data-annotation')
+      if (content) {
+        showTooltip(currentHoveredElement, content)
+      }
+    }
+  }, { passive: true })
+  
+  // 监听窗口大小变化事件
+  window.addEventListener('resize', () => {
+    if (currentHoveredElement && tooltip && tooltip.style.opacity === '1') {
+      const content = currentHoveredElement.getAttribute('data-annotation')
+      if (content) {
+        showTooltip(currentHoveredElement, content)
+      }
     }
   })
 }
@@ -969,6 +1080,7 @@ const setupAnnotationTooltips = () => {
   border-radius: 3px;
   transition: all 0.3s ease;
   display: inline;
+  overflow: visible;
 }
 
 .annotation:hover {
@@ -977,7 +1089,7 @@ const setupAnnotationTooltips = () => {
 }
 
 /* 批注指示器小点 */
-.annotation-indicator {
+.text-display .annotation .annotation-indicator {
   position: absolute;
   top: -2px;
   right: -2px;
@@ -990,10 +1102,19 @@ const setupAnnotationTooltips = () => {
   z-index: 10;
 }
 
+/* 确保批注指示器只在文本展示区域内显示 */
+.annotation-indicator {
+  display: none;
+}
+
+.text-display .annotation-indicator {
+  display: block;
+}
+
 /* 悬浮提示现在通过JavaScript动态创建 */
 
 /* 确保悬浮窗口在文本上方显示 */
-.annotation:hover .annotation-indicator {
+.text-display .annotation:hover .annotation-indicator {
   background-color: #d32f2f;
   transform: scale(1.2);
   transition: all 0.2s ease;
@@ -1021,5 +1142,165 @@ const setupAnnotationTooltips = () => {
   align-items: center;
   justify-content: center;
   font-weight: bold;
+}
+
+/* 展开/收起按钮容器样式 */
+.toggle-button-container {
+  display: flex;
+  justify-content: center;
+  padding: 20px 0;
+  margin-top: 20px;
+  position: relative;
+  z-index: 1001;
+}
+
+.main-toggle-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 24px;
+  background: linear-gradient(135deg, #42a5f5 0%, #1976d2 100%);
+  color: white;
+  border: none;
+  border-radius: 25px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  box-shadow: 0 4px 15px rgba(66, 165, 245, 0.3);
+  font-size: 14px;
+}
+
+.main-toggle-btn:hover {
+  background: linear-gradient(135deg, #1976d2 0%, #1565c0 100%);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(25, 118, 210, 0.4);
+}
+
+.main-toggle-btn svg {
+  transition: transform 0.3s ease;
+}
+
+.main-toggle-btn svg.rotated {
+  transform: rotate(180deg);
+}
+
+/* 结果展示栏样式 */
+.results-panel {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: white;
+  border-top: 2px solid #e0e0e0;
+  box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.1);
+  transform: translateY(calc(100% - 60px));
+  transition: transform 0.3s ease;
+  z-index: 1000;
+  max-height: 50vh;
+  overflow: hidden;
+}
+
+.results-panel.show {
+  transform: translateY(0);
+}
+
+.results-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 15px 20px;
+  background: #f8f9fa;
+  border-bottom: 1px solid #e0e0e0;
+}
+
+.results-header h3 {
+  margin: 0;
+  font-size: 16px;
+  color: #333;
+}
+
+.toggle-btn {
+  background: #007bff;
+  color: white;
+  border: none;
+  padding: 6px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background-color 0.2s;
+}
+
+.toggle-btn:hover {
+  background: #0056b3;
+}
+
+.results-content {
+  max-height: calc(50vh - 60px);
+  overflow-y: auto;
+  padding: 0;
+}
+
+.no-results {
+  padding: 20px;
+  text-align: center;
+  color: #666;
+  font-style: italic;
+}
+
+.results-list {
+  padding: 0;
+}
+
+.result-item {
+  padding: 15px 20px;
+  border-bottom: 1px solid #f0f0f0;
+  transition: background-color 0.2s;
+}
+
+.result-item:hover {
+  background-color: #f8f9fa;
+}
+
+.result-item:last-child {
+  border-bottom: none;
+}
+
+.result-header {
+  display: flex;
+  align-items: flex-start;
+  margin-bottom: 8px;
+}
+
+.result-index {
+  background: #007bff;
+  color: white;
+  border-radius: 50%;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: bold;
+  margin-right: 12px;
+  flex-shrink: 0;
+}
+
+.result-text {
+  background: #fff3cd;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-weight: 500;
+  color: #856404;
+  border-left: 3px solid #ffc107;
+  flex: 1;
+  word-break: break-all;
+}
+
+.result-annotation {
+  margin-left: 36px;
+  color: #666;
+  line-height: 1.5;
+  font-size: 14px;
 }
 </style>

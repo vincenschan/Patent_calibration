@@ -56,11 +56,11 @@ export async function analyzeLLM(text, prompt, config) {
         messages: [
           {
             role: 'system',
-            content: '你是一个专业的专利审查员，请仔细分析提供的专利文本，识别其中可能存在的问题并提供修改建议。'
+            content: `${prompt}`
           },
           {
             role: 'user',
-            content: `请分析以下专利文本：\n\n${text}\n\n分析要求：${prompt}`
+            content: `请分析以下专利文本：\n\n${text}\n\n`
           }
         ],
         temperature: 0.7,
@@ -153,12 +153,111 @@ function parseAnalysisResult(analysisResult, originalText) {
       return createFallbackAnnotations(analysisResult, originalText)
     }
     
-    return annotations
+    // 应用最小长度和重叠检测
+    return processAnnotations(annotations, originalText)
     
   } catch (error) {
     console.error('解析分析结果失败:', error)
     return createFallbackAnnotations(analysisResult, originalText)
   }
+}
+
+/**
+ * 处理批注数组，应用最小长度限制和重叠检测
+ * @param {Array} annotations - 原始批注数组
+ * @param {string} originalText - 原始文本
+ * @returns {Array} - 处理后的批注数组
+ */
+export function processAnnotations(annotations, originalText) {
+  if (!annotations || annotations.length === 0) return []
+  
+  // 1. 过滤掉长度小于10个字符的chunk
+  let filteredAnnotations = annotations.filter(annotation => {
+    const textLength = annotation.text ? annotation.text.length : (annotation.endIndex - annotation.startIndex)
+    return textLength >= 10
+  })
+  
+  // 2. 扩展过短的chunk到至少10个字符
+  filteredAnnotations = filteredAnnotations.map(annotation => {
+    const currentLength = annotation.endIndex - annotation.startIndex
+    if (currentLength < 10) {
+      // 尝试向前后扩展
+      const expandLength = Math.ceil((10 - currentLength) / 2)
+      let newStart = Math.max(0, annotation.startIndex - expandLength)
+      let newEnd = Math.min(originalText.length, annotation.endIndex + expandLength)
+      
+      // 确保至少10个字符
+      if (newEnd - newStart < 10) {
+        if (newEnd < originalText.length) {
+          newEnd = Math.min(originalText.length, newStart + 10)
+        } else {
+          newStart = Math.max(0, newEnd - 10)
+        }
+      }
+      
+      return {
+        ...annotation,
+        startIndex: newStart,
+        endIndex: newEnd,
+        text: originalText.substring(newStart, newEnd)
+      }
+    }
+    return annotation
+  })
+  
+  // 3. 检测和处理重叠
+  return removeOverlaps(filteredAnnotations)
+}
+
+/**
+ * 移除重叠的批注
+ * @param {Array} annotations - 批注数组
+ * @returns {Array} - 去重后的批注数组
+ */
+function removeOverlaps(annotations) {
+  if (annotations.length <= 1) return annotations
+  
+  // 按起始位置排序
+  const sorted = [...annotations].sort((a, b) => a.startIndex - b.startIndex)
+  const result = []
+  
+  for (let i = 0; i < sorted.length; i++) {
+    const current = sorted[i]
+    let hasOverlap = false
+    
+    // 检查与已添加的批注是否重叠
+    for (let j = 0; j < result.length; j++) {
+      const existing = result[j]
+      
+      // 检测重叠：当前批注的开始位置在已存在批注范围内，或结束位置在已存在批注范围内
+      if ((current.startIndex >= existing.startIndex && current.startIndex < existing.endIndex) ||
+          (current.endIndex > existing.startIndex && current.endIndex <= existing.endIndex) ||
+          (current.startIndex <= existing.startIndex && current.endIndex >= existing.endIndex)) {
+        
+        // 合并重叠的批注
+        const mergedStart = Math.min(current.startIndex, existing.startIndex)
+        const mergedEnd = Math.max(current.endIndex, existing.endIndex)
+        
+        result[j] = {
+          ...existing,
+          startIndex: mergedStart,
+          endIndex: mergedEnd,
+          text: existing.text, // 保持原有文本
+          annotation: existing.annotation + '\n\n' + current.annotation // 合并批注内容
+        }
+        
+        hasOverlap = true
+        break
+      }
+    }
+    
+    // 如果没有重叠，直接添加
+    if (!hasOverlap) {
+      result.push(current)
+    }
+  }
+  
+  return result
 }
 
 /**
@@ -183,12 +282,15 @@ function createFallbackAnnotations(analysisResult, originalText) {
       const sentenceEnd = originalText.indexOf('。', index)
       const sentence = originalText.substring(sentenceStart, sentenceEnd !== -1 ? sentenceEnd + 1 : originalText.length)
       
-      annotations.push({
-        text: sentence.trim(),
-        startIndex: sentenceStart,
-        endIndex: sentenceEnd !== -1 ? sentenceEnd + 1 : originalText.length,
-        annotation: `检测到可能的问题：使用了"${keyword}"等不确定性表述。\n\n建议：在专利申请中应避免使用不确定性的表述，建议具体列举或使用更精确的描述。\n\nLLM分析结果：\n${cleanedResult}`
-      })
+      // 确保句子长度至少10个字符
+      if (sentence.trim().length >= 10) {
+        annotations.push({
+          text: sentence.trim(),
+          startIndex: sentenceStart,
+          endIndex: sentenceEnd !== -1 ? sentenceEnd + 1 : originalText.length,
+          annotation: `检测到可能的问题：使用了"${keyword}"等不确定性表述。\n\n建议：在专利申请中应避免使用不确定性的表述，建议具体列举或使用更精确的描述。\n\nLLM分析结果：\n${cleanedResult}`
+        })
+      }
       
       index = originalText.indexOf(keyword, index + 1)
     }
@@ -196,48 +298,19 @@ function createFallbackAnnotations(analysisResult, originalText) {
   
   // 如果没有找到关键词，创建一个通用的批注
   if (annotations.length === 0) {
+    const chunkLength = Math.max(10, Math.min(100, originalText.length))
     annotations.push({
-      text: originalText.substring(0, Math.min(100, originalText.length)),
+      text: originalText.substring(0, chunkLength),
       startIndex: 0,
-      endIndex: Math.min(100, originalText.length),
+      endIndex: chunkLength,
       annotation: `LLM分析结果：\n${cleanedResult}`
     })
   }
   
-  // 如果没有找到任何问题，创建一些示例批注用于测试
-  if (annotations.length === 0 && text.length > 0) {
-    const sentences = text.split(/[。！？\n]/).filter(s => s.trim().length > 10)
-    
-    if (sentences.length > 0) {
-      // 随机选择1-3个句子进行批注
-      const numAnnotations = Math.min(3, Math.max(1, Math.floor(sentences.length / 3)))
-      const selectedIndices = []
-      
-      for (let i = 0; i < numAnnotations; i++) {
-        let randomIndex
-        do {
-          randomIndex = Math.floor(Math.random() * sentences.length)
-        } while (selectedIndices.includes(randomIndex))
-        selectedIndices.push(randomIndex)
-        
-        const sentence = sentences[randomIndex].trim()
-        const startIndex = text.indexOf(sentence)
-        
-        if (startIndex !== -1) {
-          annotations.push({
-            text: sentence,
-            startIndex: startIndex,
-            endIndex: startIndex + sentence.length,
-            annotation: `专利审查建议：\n\n此句表述可以进一步优化，建议：\n1. 确保技术术语的准确性\n2. 避免使用模糊或不确定的表述\n3. 保持逻辑清晰和结构完整\n\n当前句子："${sentence}"`
-          })
-        }
-      }
-    }
-  }
-  
-  console.log(`模拟LLM分析完成，生成 ${annotations.length} 个批注`)
-  return annotations
+  // 应用处理逻辑
+  return processAnnotations(annotations, originalText)
 }
+
 
 /**
  * 将批注应用到文本中，生成带有标注的HTML
@@ -250,8 +323,11 @@ export function applyAnnotations(originalText, annotations) {
     return originalText.replace(/\n/g, '<br>')
   }
   
+  // 应用处理逻辑：最小长度限制和重叠检测
+  const processedAnnotations = processAnnotations(annotations, originalText)
+  
   // 按照起始位置排序，从后往前处理避免位置偏移
-  const sortedAnnotations = [...annotations].sort((a, b) => b.startIndex - a.startIndex)
+  const sortedAnnotations = [...processedAnnotations].sort((a, b) => b.startIndex - a.startIndex)
   
   let result = originalText
   
@@ -291,8 +367,11 @@ export function applyVisualAnnotations(originalText, annotations) {
     return originalText.includes('<') ? originalText : originalText.replace(/\n/g, '<br>')
   }
   
+  // 应用处理逻辑：最小长度限制和重叠检测
+  const processedAnnotations = processAnnotations(annotations, originalText)
+  
   // 按照起始位置排序，从后往前处理避免位置偏移
-  const sortedAnnotations = [...annotations].sort((a, b) => b.startIndex - a.startIndex)
+  const sortedAnnotations = [...processedAnnotations].sort((a, b) => b.startIndex - a.startIndex)
   
   let result = originalText
   
@@ -374,7 +453,8 @@ export async function mockLLMAnalysis(text, prompt) {
       
       const sentence = text.substring(sentenceStart, sentenceEnd).trim()
       
-      if (sentence.length > 0) {
+      // 确保句子长度至少10个字符
+      if (sentence.length >= 10) {
         annotations.push({
           text: sentence,
           startIndex: sentenceStart,
@@ -387,5 +467,6 @@ export async function mockLLMAnalysis(text, prompt) {
     }
   }
   
-  return annotations
+  // 应用处理逻辑（最小长度和重叠检测）
+  return processAnnotations(annotations, text)
 }
