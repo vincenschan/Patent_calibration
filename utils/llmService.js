@@ -18,7 +18,96 @@ const API_CONFIGS = {
   custom: {
     baseURL: '',
     model: 'gpt-3.5-turbo'
+  },
+  custom: {
+    baseURL: '',
+    model: 'Qwen-14B',
+    apiKey: ''
   }
+}
+
+/**
+ * 智能文本分割函数
+ * 按照句号/感叹号/问号/段落的维度进行分割，确保每个chunk最少10个字
+ * @param {string} text - 要分割的文本
+ * @returns {Array} - 分割后的文本块数组
+ */
+function intelligentTextChunking(text) {
+  if (!text || typeof text !== 'string') return []
+  
+  // 清理文本，移除HTML标签但保留换行
+  const cleanText = text.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ')
+  
+  const chunks = []
+  const minChunkLength = 10
+  
+  // 按段落分割（双换行或单换行）
+  const paragraphs = cleanText.split(/\n\s*\n|\n/).filter(p => p.trim())
+  
+  for (const paragraph of paragraphs) {
+    if (paragraph.trim().length < minChunkLength) {
+      // 段落太短，尝试与前一个chunk合并
+      if (chunks.length > 0) {
+        chunks[chunks.length - 1] += '\n' + paragraph.trim()
+      } else {
+        chunks.push(paragraph.trim())
+      }
+      continue
+    }
+    
+    // 按句子分割（句号、感叹号、问号）
+    const sentences = paragraph.split(/([。！？])/).filter(s => s.trim())
+    let currentChunk = ''
+    
+    for (let i = 0; i < sentences.length; i++) {
+      const sentence = sentences[i]
+      
+      // 如果是标点符号，添加到当前chunk
+      if (['。', '！', '？'].includes(sentence)) {
+        currentChunk += sentence
+        
+        // 检查chunk长度
+        if (currentChunk.length >= minChunkLength) {
+          chunks.push(currentChunk.trim())
+          currentChunk = ''
+        }
+      } else {
+        currentChunk += sentence
+      }
+    }
+    
+    // 处理剩余的chunk
+    if (currentChunk.trim()) {
+      if (currentChunk.length >= minChunkLength) {
+        chunks.push(currentChunk.trim())
+      } else if (chunks.length > 0) {
+        // 太短的chunk与前一个合并
+        chunks[chunks.length - 1] += currentChunk
+      } else {
+        chunks.push(currentChunk.trim())
+      }
+    }
+  }
+  
+  // 最终检查，确保所有chunks都满足最小长度要求
+  const finalChunks = []
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]
+    if (chunk.length >= minChunkLength) {
+      finalChunks.push(chunk)
+    } else if (finalChunks.length > 0) {
+      // 与前一个chunk合并
+      finalChunks[finalChunks.length - 1] += ' ' + chunk
+    } else if (i < chunks.length - 1) {
+      // 与下一个chunk合并
+      chunks[i + 1] = chunk + ' ' + chunks[i + 1]
+    } else {
+      // 最后一个chunk，即使长度不够也保留
+      finalChunks.push(chunk)
+    }
+  }
+  
+  return finalChunks
 }
 
 /**
@@ -44,6 +133,20 @@ export async function analyzeLLM(text, prompt, config) {
       throw new Error('请配置API地址')
     }
     
+    // 智能分割文本为chunks
+    const chunks = intelligentTextChunking(text)
+    console.log('文本分割结果:', chunks)
+    
+    // 构建增强的prompt，要求LLM按照指定格式返回结果
+    const enhancedPrompt = `${prompt}
+
+请严格按照以下格式返回分析结果，每个问题必须包含三行：
+第一行：原文chunk（必须与原文完全一致）
+第二行：详细错误原因
+第三行：修改建议
+
+如果没有问题就忽略该chunk。每个问题之间用空行分隔。`
+    
     // 构建请求
     const response = await fetch(`${baseURL}/chat/completions`, {
       method: 'POST',
@@ -56,11 +159,11 @@ export async function analyzeLLM(text, prompt, config) {
         messages: [
           {
             role: 'system',
-            content: `${prompt}`
+            content: enhancedPrompt
           },
           {
             role: 'user',
-            content: `请分析以下专利文本：\n\n${text}\n\n`
+            content: `请分析以下专利文本，依次按照"句号/感叹号/问号/段落"的维度进行分割分析：\n\n${text}\n\n`
           }
         ],
         temperature: 0.7,
@@ -106,60 +209,185 @@ function parseAnalysisResult(analysisResult, originalText) {
   const annotations = []
   
   try {
-    // 清理LLM返回结果中的HTML标签
-    const cleanedResult = analysisResult.replace(/<\/?[^>]+(>|$)/g, '').replace(/&nbsp;/g, ' ')
+    // 清理LLM返回结果中的HTML标签和多余空白
+    const cleanedResult = analysisResult
+      .replace(/<\/?[^>]+(>|$)/g, '')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .trim()
     
-    // 尝试解析结构化的分析结果
-    // 假设LLM返回的格式包含问题片段和建议
-    const lines = cleanedResult.split('\n').filter(line => line.trim())
+    console.log('清理后的LLM结果:', cleanedResult)
     
-    let currentIssue = null
+    // 按空行分割，每个问题应该是一个独立的块
+    const problemBlocks = cleanedResult.split(/\n\s*\n/).filter(block => block.trim())
     
-    for (const line of lines) {
-      // 识别问题片段（通常以引号或特定标记开始）
-      const quotedMatch = line.match(/[""'']([^""'']+)[""'']/)
-      if (quotedMatch) {
-        const problemText = quotedMatch[1]
-        const textIndex = originalText.indexOf(problemText)
+    console.log('分割后的问题块数量:', problemBlocks.length)
+    
+    for (let i = 0; i < problemBlocks.length; i++) {
+      const block = problemBlocks[i]
+      const lines = block.split('\n').filter(line => line.trim())
+      
+      console.log(`处理第${i+1}个问题块，行数:`, lines.length)
+      
+      if (lines.length >= 3) {
+        // 严格验证三行格式：原文chunk、错误原因、修改建议
+        const originalChunk = lines[0].trim()
+        const errorReason = lines[1].trim()
+        const suggestion = lines[2].trim()
         
-        if (textIndex !== -1) {
-          currentIssue = {
-            text: problemText,
-            startIndex: textIndex,
-            endIndex: textIndex + problemText.length,
-            issues: []
+        // 验证内容质量
+        if (originalChunk.length < 5) {
+          console.warn(`第${i+1}个块的原文chunk太短，跳过:`, originalChunk)
+          continue
+        }
+        
+        if (errorReason.length < 10) {
+          console.warn(`第${i+1}个块的错误原因太简单，跳过:`, errorReason)
+          continue
+        }
+        
+        // 在原文中查找chunk的位置
+        const chunkIndex = findChunkInText(originalChunk, originalText)
+        
+        if (chunkIndex !== -1) {
+          const annotation = {
+            text: originalChunk,
+            startIndex: chunkIndex,
+            endIndex: chunkIndex + originalChunk.length,
+            annotation: `错误原因：${errorReason}\n\n修改建议：${suggestion}`
+          }
+          annotations.push(annotation)
+          console.log(`成功添加第${annotations.length}个批注:`, {
+            text: originalChunk.substring(0, 20) + '...',
+            startIndex: chunkIndex,
+            length: originalChunk.length
+          })
+        } else {
+          console.warn(`第${i+1}个块的原文chunk在原文中未找到:`, originalChunk.substring(0, 30))
+        }
+      } else if (lines.length >= 2) {
+        // 两行格式：尝试识别原文和问题描述
+        const firstLine = lines[0].trim()
+        const secondLine = lines[1].trim()
+        
+        if (firstLine.length >= 5 && secondLine.length >= 10) {
+          const chunkIndex = findChunkInText(firstLine, originalText)
+          
+          if (chunkIndex !== -1) {
+            annotations.push({
+              text: firstLine,
+              startIndex: chunkIndex,
+              endIndex: chunkIndex + firstLine.length,
+              annotation: secondLine
+            })
+            console.log(`添加两行格式批注:`, firstLine.substring(0, 20))
           }
         }
-      }
-      
-      // 识别问题描述和建议
-      if (currentIssue && (line.includes('问题') || line.includes('建议') || line.includes('修改'))) {
-        currentIssue.issues.push(line.trim())
-      }
-      
-      // 如果找到了完整的问题描述，添加到结果中
-      if (currentIssue && currentIssue.issues.length > 0 && 
-          (line.trim() === '' || lines.indexOf(line) === lines.length - 1)) {
-        annotations.push({
-          ...currentIssue,
-          annotation: currentIssue.issues.join('\n')
-        })
-        currentIssue = null
+      } else {
+        console.warn(`第${i+1}个块格式不符合要求，行数不足:`, lines.length)
       }
     }
     
-    // 如果没有找到结构化的结果，尝试简单的文本匹配
+    // 如果没有找到结构化的结果，尝试其他解析方法
     if (annotations.length === 0) {
-      return createFallbackAnnotations(analysisResult, originalText)
+      console.log('未找到标准格式结果，尝试备用解析方法')
+      return parseAlternativeFormat(cleanedResult, originalText)
     }
     
-    // 应用最小长度和重叠检测
-    return processAnnotations(annotations, originalText)
+    console.log('最终解析到的批注数量:', annotations.length)
+    return annotations
     
   } catch (error) {
     console.error('解析分析结果失败:', error)
     return createFallbackAnnotations(analysisResult, originalText)
   }
+}
+
+/**
+ * 在文本中查找chunk的位置，支持模糊匹配
+ * @param {string} chunk - 要查找的文本块
+ * @param {string} text - 原始文本
+ * @returns {number} - 找到的位置索引，未找到返回-1
+ */
+function findChunkInText(chunk, text) {
+  if (!chunk || !text) return -1
+  
+  // 清理chunk和text，移除多余的空白字符
+  const cleanChunk = chunk.replace(/\s+/g, ' ').trim()
+  const cleanText = text.replace(/\s+/g, ' ')
+  
+  // 直接查找
+  let index = cleanText.indexOf(cleanChunk)
+  if (index !== -1) {
+    // 需要映射回原始文本的位置
+    return mapCleanIndexToOriginal(index, text, cleanText)
+  }
+  
+  // 模糊匹配：去除标点符号后查找
+  const chunkNoPunct = cleanChunk.replace(/[。！？，、；：]/g, '')
+  const textNoPunct = cleanText.replace(/[。！？，、；：]/g, '')
+  
+  index = textNoPunct.indexOf(chunkNoPunct)
+  if (index !== -1) {
+    return mapCleanIndexToOriginal(index, text, textNoPunct)
+  }
+  
+  // 如果还是找不到，尝试查找chunk的前半部分
+  if (cleanChunk.length > 20) {
+    const partialChunk = cleanChunk.substring(0, 20)
+    index = cleanText.indexOf(partialChunk)
+    if (index !== -1) {
+      return mapCleanIndexToOriginal(index, text, cleanText)
+    }
+  }
+  
+  return -1
+}
+
+/**
+ * 将清理后文本的索引映射回原始文本的索引
+ * @param {number} cleanIndex - 清理后文本的索引
+ * @param {string} originalText - 原始文本
+ * @param {string} cleanText - 清理后的文本
+ * @returns {number} - 原始文本中的索引
+ */
+function mapCleanIndexToOriginal(cleanIndex, originalText, cleanText) {
+  // 简化实现：直接在原始文本中查找
+  const targetSubstring = cleanText.substring(cleanIndex, cleanIndex + 10)
+  return originalText.indexOf(targetSubstring.replace(/\s+/g, ' '))
+}
+
+/**
+ * 解析其他格式的LLM返回结果
+ * @param {string} result - LLM返回结果
+ * @param {string} originalText - 原始文本
+ * @returns {Array} - 解析后的批注数组
+ */
+function parseAlternativeFormat(result, originalText) {
+  const annotations = []
+  const lines = result.split('\n').filter(line => line.trim())
+  
+  for (const line of lines) {
+    // 查找引号中的文本
+    const quotedMatches = line.match(/[""'']([^""'']+)[""'']/g)
+    if (quotedMatches) {
+      for (const match of quotedMatches) {
+        const text = match.replace(/[""'']/g, '')
+        const index = findChunkInText(text, originalText)
+        if (index !== -1) {
+          annotations.push({
+            text: text,
+            startIndex: index,
+            endIndex: index + text.length,
+            annotation: line.replace(match, '').trim() || '发现潜在问题，请检查此处表述是否符合专利规范。'
+          })
+        }
+      }
+    }
+  }
+  
+  return annotations.length > 0 ? annotations : createFallbackAnnotations(result, originalText)
 }
 
 /**
@@ -370,14 +598,89 @@ export function applyVisualAnnotations(originalText, annotations) {
   // 应用处理逻辑：最小长度限制和重叠检测
   const processedAnnotations = processAnnotations(annotations, originalText)
   
+  // 创建一个数组来标记每个字符是否需要高亮
+  const charAnnotations = new Array(originalText.length).fill(null)
+  
+  // 标记需要高亮的字符
+  for (let i = 0; i < processedAnnotations.length; i++) {
+    const annotation = processedAnnotations[i]
+    const { startIndex, endIndex, annotation: comment } = annotation
+    
+    // 确保索引有效
+    if (startIndex >= 0 && endIndex <= originalText.length && startIndex < endIndex) {
+      for (let j = startIndex; j < endIndex; j++) {
+        charAnnotations[j] = {
+          annotationIndex: i,
+          comment: comment,
+          isStart: j === startIndex,
+          isEnd: j === endIndex - 1
+        }
+      }
+    }
+  }
+  
+  // 构建结果HTML
+  let result = ''
+  let inAnnotation = false
+  let currentAnnotation = null
+  
+  // 检查是否包含HTML标签
+  const hasHtmlTags = /<[^>]+>/g.test(originalText)
+  
+  if (hasHtmlTags) {
+    // 如果包含HTML标签，使用更复杂的处理逻辑
+    return applyAnnotationsWithHtmlPreservation(originalText, processedAnnotations)
+  }
+  
+  // 简单文本处理
+  for (let i = 0; i < originalText.length; i++) {
+    const char = originalText[i]
+    const annotation = charAnnotations[i]
+    
+    if (annotation && !inAnnotation) {
+      // 开始一个新的高亮区域
+      const safeComment = escapeHtmlAttribute(annotation.comment)
+      result += `<span class="annotation" data-annotation="${safeComment}" data-index="${annotation.annotationIndex}" id="annotation-${annotation.annotationIndex}">`
+      inAnnotation = true
+      currentAnnotation = annotation
+    } else if (!annotation && inAnnotation) {
+      // 结束当前高亮区域
+      result += '<span class="annotation-indicator"></span></span>'
+      inAnnotation = false
+      currentAnnotation = null
+    }
+    
+    // 添加字符（保持格式）
+    if (char === '\n') {
+      result += '<br>'
+    } else {
+      result += char
+    }
+    
+    // 如果是最后一个字符且在高亮区域内，需要关闭标签
+    if (i === originalText.length - 1 && inAnnotation) {
+      result += '<span class="annotation-indicator"></span></span>'
+    }
+  }
+  
+  return result
+}
+
+/**
+ * 处理包含HTML标签的文本，保持格式完整性
+ * @param {string} originalText - 原始文本
+ * @param {Array} annotations - 批注数组
+ * @returns {string} - 处理后的HTML
+ */
+function applyAnnotationsWithHtmlPreservation(originalText, annotations) {
   // 按照起始位置排序，从后往前处理避免位置偏移
-  const sortedAnnotations = [...processedAnnotations].sort((a, b) => b.startIndex - a.startIndex)
+  const sortedAnnotations = [...annotations].sort((a, b) => b.startIndex - a.startIndex)
   
   let result = originalText
   
   for (let i = 0; i < sortedAnnotations.length; i++) {
     const annotation = sortedAnnotations[i]
-    const { startIndex, endIndex, text, annotation: comment } = annotation
+    const { startIndex, endIndex, annotation: comment } = annotation
     
     // 确保索引有效
     if (startIndex >= 0 && endIndex <= result.length && startIndex < endIndex) {
@@ -385,19 +688,42 @@ export function applyVisualAnnotations(originalText, annotations) {
       const annotatedText = result.substring(startIndex, endIndex)
       const afterText = result.substring(endIndex)
       
-      // 创建只有视觉标记的HTML，保留悬浮提示功能但不显示批注文字
-      const safeComment = comment.replace(/"/g, '&quot;').replace(/'/g, '&#39;')
-      // 不转义HTML标签，保持图片等HTML元素的正常显示
-      const safeAnnotatedText = annotatedText
+      // 检查annotatedText是否包含HTML标签
+      const hasHtmlInAnnotation = /<[^>]+>/g.test(annotatedText)
       
-      const annotatedHTML = `<span class="annotation" data-annotation="${safeComment}" data-index="${i}">${safeAnnotatedText}<span class="annotation-indicator"></span></span>`
+      if (hasHtmlInAnnotation) {
+        // 如果批注区域包含HTML标签，跳过此批注以避免破坏HTML结构
+        console.warn('跳过包含HTML标签的批注区域:', annotatedText.substring(0, 50))
+        continue
+      }
+      
+      // 创建批注HTML
+      const safeComment = escapeHtmlAttribute(comment)
+      const annotatedHTML = `<span class="annotation" data-annotation="${safeComment}" data-index="${i}" id="annotation-${i}">${annotatedText}<span class="annotation-indicator"></span></span>`
       
       result = beforeText + annotatedHTML + afterText
     }
   }
   
-  // 如果包含HTML标签（如图片），直接返回，否则转换换行符
-  return result.includes('<img') ? result : result.replace(/\n/g, '<br>')
+  // 转换换行符，但保持HTML标签不变
+  return result.replace(/\n(?![^<]*>)/g, '<br>')
+}
+
+/**
+ * 安全地转义HTML属性值
+ * @param {string} text - 要转义的文本
+ * @returns {string} - 转义后的文本
+ */
+function escapeHtmlAttribute(text) {
+  if (typeof text !== 'string') return ''
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
 }
 
 /**

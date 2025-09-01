@@ -96,7 +96,7 @@
             >
               <div class="result-header">
                 <span class="result-index">{{ index + 1 }}</span>
-                <span class="result-text">{{ result.text }}</span>
+                <span class="result-text clickable-chunk" @click="scrollToAnnotation(index)">{{ result.text }}</span>
               </div>
               <div class="result-annotation">{{ result.annotation }}</div>
             </div>
@@ -303,6 +303,31 @@ const toggleSettings = () => {
 // 切换结果展示面板
 const toggleResults = () => {
   showResults.value = !showResults.value
+}
+
+// 滚动到对应的批注位置
+const scrollToAnnotation = (index) => {
+  const targetElement = document.getElementById(`annotation-${index}`)
+  if (targetElement) {
+    // 滚动到目标元素
+    targetElement.scrollIntoView({ 
+      behavior: 'smooth', 
+      block: 'center' 
+    })
+    
+    // 添加临时高亮效果
+    targetElement.style.transition = 'all 0.3s ease'
+    targetElement.style.transform = 'scale(1.05)'
+    targetElement.style.boxShadow = '0 0 20px rgba(255, 0, 0, 0.5)'
+    
+    // 3秒后移除高亮效果
+    setTimeout(() => {
+      targetElement.style.transform = ''
+      targetElement.style.boxShadow = ''
+    }, 3000)
+  } else {
+    console.warn(`未找到索引为 ${index} 的批注元素`)
+  }
 }
 
 // 保存设置
@@ -525,22 +550,33 @@ const setupAnnotationTooltips = () => {
     const tooltipEl = createTooltip()
     tooltipEl.textContent = content
     
-    // 计算位置的函数
+    // 计算位置的函数 - 紧挨着高亮chunk显示
     const calculatePosition = () => {
       const rect = element.getBoundingClientRect()
       const tooltipRect = tooltipEl.getBoundingClientRect()
+      const indicator = element.querySelector('.annotation-indicator')
+      const indicatorRect = indicator ? indicator.getBoundingClientRect() : rect
       
-      // 计算位置
-      let left = rect.left + rect.width / 2 - tooltipRect.width / 2
-      let top = rect.top - tooltipRect.height - 10
+      // 默认在红点上方显示，左下角与红点对齐
+      let left = indicatorRect.left - 10 // 左下角与红点对齐，稍微向左偏移
+      let top = indicatorRect.top - tooltipRect.height - 8 // 在红点上方，留8px间距
       
-      // 确保不超出视窗
-      if (left < 10) left = 10
-      if (left + tooltipRect.width > window.innerWidth - 10) {
+      // 边界检测 - 左右边界
+      if (left < 10) {
+        left = 10
+      } else if (left + tooltipRect.width > window.innerWidth - 10) {
         left = window.innerWidth - tooltipRect.width - 10
       }
+      
+      // 边界检测 - 上下边界
       if (top < 10) {
-        top = rect.bottom + 10
+        // 上方空间不够，切换到红点下方显示
+        top = indicatorRect.bottom + 8
+        
+        // 如果下方也不够，则强制显示在视窗内
+        if (top + tooltipRect.height > window.innerHeight - 10) {
+          top = window.innerHeight - tooltipRect.height - 10
+        }
       }
       
       tooltipEl.style.left = left + 'px'
@@ -583,19 +619,22 @@ const setupAnnotationTooltips = () => {
   // 当前悬浮的元素引用
   let currentHoveredElement = null
   
-  // 事件委托处理批注悬浮
+  // 事件委托处理批注悬浮 - 只在红点上触发
   document.addEventListener('mouseover', (e) => {
-    if (e.target.classList.contains('annotation')) {
-      const content = e.target.getAttribute('data-annotation')
-      if (content) {
-        currentHoveredElement = e.target
-        showTooltip(e.target, content)
+    if (e.target.classList.contains('annotation-indicator')) {
+      const annotationElement = e.target.parentElement
+      if (annotationElement && annotationElement.classList.contains('annotation')) {
+        const content = annotationElement.getAttribute('data-annotation')
+        if (content) {
+          currentHoveredElement = annotationElement
+          showTooltip(annotationElement, content)
+        }
       }
     }
   })
   
   document.addEventListener('mouseout', (e) => {
-    if (e.target.classList.contains('annotation')) {
+    if (e.target.classList.contains('annotation-indicator')) {
       currentHoveredElement = null
       hideTooltip()
     }
@@ -1073,33 +1112,43 @@ const setupAnnotationTooltips = () => {
 <style>
 /* 批注样式 - 全局样式，不使用scoped */
 .annotation {
-  background-color: rgba(244, 67, 54, 0.3) !important;
+  background-color: #ffebee !important;
   position: relative;
   cursor: pointer;
   padding: 2px 4px;
   border-radius: 3px;
-  transition: all 0.3s ease;
+  transition: all 0.2s ease;
   display: inline;
   overflow: visible;
+  border: 1px solid #ffcdd2;
 }
 
 .annotation:hover {
-  background-color: rgba(244, 67, 54, 0.4) !important;
+  background-color: #ffcdd2 !important;
+  border-color: #ef5350;
   box-shadow: 0 2px 8px rgba(244, 67, 54, 0.3);
 }
 
 /* 批注指示器小点 */
 .text-display .annotation .annotation-indicator {
   position: absolute;
-  top: -2px;
-  right: -2px;
-  width: 6px;
-  height: 6px;
+  top: -3px;
+  right: -3px;
+  width: 10px;
+  height: 10px;
   background-color: #f44336;
   border-radius: 50%;
-  border: 1px solid white;
+  border: 2px solid white;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
   z-index: 10;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.text-display .annotation .annotation-indicator:hover {
+  transform: scale(1.2);
+  box-shadow: 0 2px 6px rgba(0,0,0,0.4);
 }
 
 /* 确保批注指示器只在文本展示区域内显示 */
@@ -1302,5 +1351,40 @@ const setupAnnotationTooltips = () => {
   color: #666;
   line-height: 1.5;
   font-size: 14px;
+}
+
+/* 可点击的原文chunk样式 */
+.clickable-chunk {
+  cursor: pointer;
+  transition: all 0.2s ease;
+  position: relative;
+}
+
+.clickable-chunk:hover {
+  background: #fff8dc !important;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 8px rgba(255, 193, 7, 0.3);
+  border-left-color: #ff6b35 !important;
+}
+
+.clickable-chunk:active {
+  transform: translateY(0);
+  box-shadow: 0 1px 4px rgba(255, 193, 7, 0.2);
+}
+
+/* 添加点击提示图标 */
+.clickable-chunk::after {
+  content: '🔗';
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  font-size: 12px;
+}
+
+.clickable-chunk:hover::after {
+  opacity: 0.7;
 }
 </style>
